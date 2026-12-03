@@ -45,9 +45,10 @@ restarts a blank TV page, reloads Wi-Fi and keeps the disk from filling up.
 **Read-only SD card:** the root filesystem is an overlay (`pi/overlay.sh`): after boot every
 write goes to RAM and is gone at the next boot, so a power cut cannot corrupt the card (it did
 on 2026-10-24). Deploys still work: they live in RAM until the next boot, and after a boot
-`update.sh` deploys master again within 5 minutes. To change something for good (`.env`, an
+`update.sh` deploys master again within 5 minutes. OS updates: on the 1st at 01:00 `update.sh`
+turns the overlay off, reboots, upgrades, turns it on and reboots again. To change something for good (`.env`, an
 `apt upgrade`): `pi/overlay.sh off`, reboot, change it, `pi/overlay.sh on`, reboot.
-`/boot/firmware` stays read-only; for `config.txt`: `sudo mount -o remount,rw /boot/firmware`.
+`/boot/firmware` stays read-only; for `config.txt` or a kernel upgrade: `sudo mount -o remount,rw /boot/firmware`.
 
 **Look at the UI on a PC:** `kiosk/preview.sh` opens the kiosk with the demo shop
 (type a barcode + Enter in the terminal to scan, e.g. `CONFIRM`); `kiosk/preview.sh shots`
