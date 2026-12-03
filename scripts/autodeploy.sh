@@ -5,7 +5,7 @@
 # so nothing has to reach the HTL network from outside.
 #
 #  1. git fetch; nothing new on master → done.
-#  2. CI gate: all GitHub check runs on the new commit finished and none failed
+#  2. CI gate: the latest run of every GitHub check on the new commit finished and none failed
 #     (still running → try again next round; no checks at all → fine).
 #  3. Fast-forward and deploy: ./deploy.sh if the repo has one, else
 #     docker compose up -d --build and wait until every container is healthy.
@@ -35,6 +35,8 @@ auth=(); [ -r "$HOME/.autodeploy-token" ] && auth=(-H "Authorization: Bearer $(t
 ci=$(curl -fsS "${auth[@]}" "https://api.github.com/repos/$REPO/commits/$new/check-runs?per_page=100" | python3 -c '
 import json, sys
 runs = json.load(sys.stdin)["check_runs"]
+# Latest run per check only: a rerun or weekly scan replaces an older failure.
+runs = list({r["name"]: r for r in sorted(runs, key=lambda r: r["id"])}.values())
 if any(r["status"] != "completed" for r in runs): print("pending")
 elif any(r["conclusion"] not in ("success", "skipped", "neutral") for r in runs): print("failed")
 else: print("ok")') || { log "GitHub API unreachable or rate-limited (token in ~/.autodeploy-token?)"; exit 0; }
