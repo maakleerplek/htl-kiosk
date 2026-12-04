@@ -79,7 +79,7 @@ pub fn category_colors(category: &str) -> (Color, Color) {
         "all" => (rgb(0xE3E1DB), rgb(0x5B5C55)),
         "drinks" | "dranken" => (rgb(0xCCDCF4), rgb(0x2F4F85)),
         "filament" => (rgb(0xCCDC9C), rgb(0x4A5C22)),
-        "wood" | "hout" => (rgb(0xECB47C), rgb(0x7F4A12)),
+        "lasermaterials" => (rgb(0xECB47C), rgb(0x7F4A12)),
         "lasercut" => (rgb(0xF6C9B4), rgb(0xA8401A)),
         "cnc" => (rgb(0xC9D3D8), rgb(0x34505E)),
         _ => (rgb(0xC4B4E4), rgb(0x4B3A7A)),
