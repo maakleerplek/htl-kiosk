@@ -126,6 +126,8 @@ pub struct CategoryData {
 /// Everything the window shows, built on the worker thread. Slint models
 /// are not `Send`, so this plain struct crosses to the UI thread instead.
 pub struct View {
+    /// `Machine::resets`.
+    pub resets: i32,
     pub state: State,
     pub message: String,
     pub message_error: bool,
@@ -236,6 +238,7 @@ fn build_view(m: &Machine, be: &dyn Backend, cfg: &Config, searching: &str) -> V
         .collect();
 
     View {
+        resets: m.resets as i32,
         state: m.state,
         message: m.message.as_ref().map(|x| x.text.clone()).unwrap_or_default(),
         message_error: m.message.as_ref().is_some_and(|x| x.error),
@@ -317,6 +320,7 @@ fn build_view(m: &Machine, be: &dyn Backend, cfg: &Config, searching: &str) -> V
             .open_sessions(be)
             .into_iter()
             .map(|s| CutView {
+                key: state::cut_key(&s.id),
                 picked: m.picked_cuts.contains(&s.id),
                 time: duration(s.seconds),
                 minutes: s.minutes as i32,
@@ -361,6 +365,8 @@ pub fn thumbnail(path: &Path) -> Option<slint::Image> {
 /// One laser cut on the laser screen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CutView {
+    /// `state::cut_key` of the session.
+    pub key: i32,
     pub name: String,
     pub minutes: i32,
     /// Laser time as 3:12.
@@ -390,9 +396,9 @@ pub fn action_from(name: &str, n: i32) -> Option<Action> {
     if let Some(n) = name.strip_prefix("session:") {
         return Some(Action::Session(n.parse().ok()?));
     }
-    // "cut:<n>" ticks or unticks laser cut n; "cuts:add" puts the ticked ones in the cart.
-    if let Some(n) = name.strip_prefix("cut:") {
-        return Some(Action::ToggleCut(n.parse().ok()?));
+    // "cut" with a cut's key ticks or unticks it; "cuts:add" puts the ticked ones in the cart.
+    if name == "cut" {
+        return Some(Action::ToggleCut(n));
     }
     if name == "cuts:add" {
         return Some(Action::AddCuts);
@@ -532,12 +538,20 @@ pub fn apply(ui: &AppWindow, v: crate::View) {
         .map(|(id, name, per_minute, minimum)| ToolRate { id: id.into(), name: name.into(), per_minute, minimum })
         .collect();
     ui.set_tools(ModelRc::new(VecModel::from(tools)));
+    // Forget pictures of cuts that are gone; the Pi has 512 MB.
+    THUMBS.with(|t| {
+        t.borrow_mut().retain(|p, _| {
+            let is_cut = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("cut_"));
+            !is_cut || v.laser_sessions.iter().any(|c| c.preview.as_ref() == Some(p))
+        })
+    });
     let sessions: Vec<LaserSessionRow> = v
         .laser_sessions
         .into_iter()
         .map(|c| {
             let preview = c.preview.as_deref().and_then(thumbnail);
             LaserSessionRow {
+                key: c.key,
                 name: c.name.into(),
                 minutes: c.minutes,
                 time: c.time.into(),
@@ -549,6 +563,13 @@ pub fn apply(ui: &AppWindow, v: crate::View) {
         })
         .collect();
     ui.set_laser_sessions(ModelRc::new(VecModel::from(sessions)));
+    if ui.get_visit() != v.resets {
+        // The next visitor must not find the last one's keypad or pop-up.
+        ui.set_visit(v.resets);
+        ui.set_print_open(false);
+        ui.set_time_open(false);
+        ui.set_volunteer_ask(false);
+    }
     ui.set_cuts_picked(v.cuts_picked.0);
     ui.set_cuts_picked_time(v.cuts_picked.1.into());
     ui.set_cuts_picked_price(v.cuts_picked.2.into());

@@ -441,7 +441,7 @@ impl Shared {
         let Ok(mut resp) = self.agent.get(format!("{}/sessions", self.cfg.laser_url)).call() else { return };
         let Ok(v) = resp.body_mut().read_json::<Value>() else { return };
         let skip: Vec<String> = self.laser_unmarked.lock().unwrap().iter().map(|(i, _)| i.clone()).collect();
-        let sessions = v
+        let sessions: Vec<LaserSession> = v
             .get("sessions")
             .and_then(Value::as_array)
             .into_iter()
@@ -458,6 +458,16 @@ impl Shared {
                 (minutes > 0 && !skip.contains(&id)).then_some(LaserSession { id, name, minutes, seconds, started, preview })
             })
             .collect();
+        // The image cache is RAM on this Pi (overlay): drop previews of cuts that are gone.
+        if let Ok(files) = std::fs::read_dir(&self.cfg.image_dir) {
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let Some(id) = name.strip_prefix("cut_").and_then(|n| n.strip_suffix(".png")) else { continue };
+                if !sessions.iter().any(|s: &LaserSession| s.id == id) {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
         *self.laser.write().unwrap() = sessions;
     }
 

@@ -31,6 +31,13 @@ pub enum State {
     VolunteerDone,
 }
 
+/// Number for a laser cut that stays the same when the background poll reorders the list,
+/// so a tap can never land on a neighbour's cut.
+pub fn cut_key(id: &str) -> i32 {
+    // FNV-1a, kept positive for Slint's int.
+    (id.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) >> 1) as i32
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Confirm,
@@ -47,8 +54,8 @@ pub enum Action {
     Time(Tool, u32),
     /// Pay laser timer session `n` of `open_sessions`.
     Session(usize),
-    /// Tick or untick laser cut `n` of `open_sessions` on the laser screen.
-    ToggleCut(usize),
+    /// Tick or untick the laser cut with this `cut_key` on the laser screen.
+    ToggleCut(i32),
     /// Put the ticked laser cuts in the cart.
     AddCuts,
     /// One unit less of cart line `n`.
@@ -116,6 +123,8 @@ pub struct Machine {
     pub done_cart: Cart,
     /// Laser cuts ticked on the laser screen, by session id. Unticking or leaving removes nothing.
     pub picked_cuts: Vec<String>,
+    /// Counts visitors: the UI closes its pop-ups when this changes.
+    pub resets: u32,
     last_interaction: Instant,
     entered: Instant,
     message_at: Instant,
@@ -130,6 +139,7 @@ impl Machine {
             last_part: None,
             done_cart: Cart::default(),
             picked_cuts: vec![],
+            resets: 0,
             last_interaction: now,
             entered: now,
             message_at: now,
@@ -157,6 +167,7 @@ impl Machine {
         self.cart.clear();
         self.picked_cuts.clear();   // the next visitor starts with nothing ticked
         self.last_part = None;
+        self.resets = self.resets.wrapping_add(1);
         self.go(State::Idle, now);
     }
 
@@ -178,6 +189,11 @@ impl Machine {
         }
         if self.state == State::PayConfirm && now - self.entered >= PAY_CONFIRM_FOR {
             self.go(State::QrDisplay, now);
+            return true;
+        }
+        // A QR left on screen would lock out the next visitor; its sale is already booked.
+        if self.state == State::QrDisplay && now.saturating_duration_since(self.last_interaction) > TIMEOUT {
+            self.reset(now);
             return true;
         }
         if self.busy() && self.state != State::Processing && now - self.last_interaction > TIMEOUT {
@@ -328,7 +344,7 @@ impl Machine {
                 Err(e) => self.error(e),
             },
             (State::Idle | State::Shopping, Event::Button(ToggleCut(n))) => {
-                if let Some(s) = self.open_sessions(be).into_iter().nth(n) {
+                if let Some(s) = self.open_sessions(be).into_iter().find(|s| cut_key(&s.id) == n) {
                     match self.picked_cuts.iter().position(|id| *id == s.id) {
                         Some(i) => { self.picked_cuts.remove(i); }
                         None => self.picked_cuts.push(s.id),
@@ -661,6 +677,24 @@ mod tests {
         assert!(m.tick(t0 + TIMEOUT + Duration::from_secs(1)));
         assert_eq!(m.state, State::Idle);
         assert!(m.cart.is_empty());
+    }
+
+    #[test]
+    fn abandoned_payment_qr_times_out() {
+        let be = Demo::new();
+        let mut m = at_qr(&be);
+        assert!(!m.tick(Instant::now()));
+        assert!(m.tick(Instant::now() + TIMEOUT + Duration::from_secs(1)));
+        assert_eq!(m.state, State::Idle);
+        assert!(m.cart.is_empty());
+    }
+
+    #[test]
+    fn a_tapped_cut_is_found_by_its_id_not_its_place() {
+        let (be, mut m) = (Demo::new(), Machine::new(Instant::now()));
+        let second = m.open_sessions(&be)[1].id.clone();
+        m.handle(&be, Event::Button(Action::ToggleCut(cut_key(&second))), Instant::now());
+        assert_eq!(m.picked_cuts, vec![second]);
     }
 
     #[test]

@@ -356,6 +356,8 @@ export component AppWindow inherits Window {
     in property <[ToolRate]> tools;
     // Open laser cuts, added with one tap each on the LASERCUT screen.
     in property <[LaserSessionRow]> laser-sessions;
+    /// Changes when the cart is reset for the next visitor.
+    in-out property <int> visit: 0;
     in-out property <bool> time-open: false;
     in-out property <string> time-id;
     in-out property <string> time-name;
@@ -924,7 +926,7 @@ export component AppWindow inherits Window {
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: s.name + "  ·  " + s.time;
-                                clicked => { root.action("cut:" + i, 0); }
+                                clicked => { root.action("cut", s.key); }
                             }
                         }
                     }

@@ -7,6 +7,7 @@
 
 use crate::state::TvPage;
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
@@ -18,34 +19,38 @@ pub const HEARTBEAT: Duration = Duration::from_secs(30);
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8765";
 
-#[derive(Default)]
-struct Inner {
-    clients: Vec<WebSocket<TcpStream>>,
-    /// Last reported state; None until the kiosk reported once.
-    busy: Option<bool>,
-}
+type Clients = Arc<Mutex<Vec<WebSocket<TcpStream>>>>;
 
 #[derive(Clone)]
 pub struct Tv {
-    inner: Arc<Mutex<Inner>>,
+    clients: Clients,
+    /// Last reported state; None until the kiosk reported once.
+    busy: Arc<Mutex<Option<bool>>>,
+    /// Messages for the sender thread: a hanging TV browser must not stall the till.
+    out: Sender<Message>,
 }
 
 fn msg(kind: &str) -> Message {
     Message::text(format!("{{\"type\":\"{kind}\"}}"))
 }
 
-impl Inner {
-    /// Send to every client; drop the ones that are gone.
-    fn broadcast(&mut self, m: &Message) {
-        self.clients.retain_mut(|ws| ws.send(m.clone()).is_ok());
-    }
+fn state_msg(busy: bool) -> Message {
+    msg(if busy { "busy" } else { "idle" })
 }
 
 impl Tv {
     /// Listen on `addr` (localhost only by default: the TV browser runs on
     /// the same Pi). The kiosk keeps working if the port is taken.
     pub fn start(addr: &str) -> Self {
-        let tv = Tv { inner: Default::default() };
+        let (out, queue) = mpsc::channel::<Message>();
+        let tv = Tv { clients: Default::default(), busy: Default::default(), out };
+        // Send to every client; drop the ones that are gone.
+        let clients = tv.clients.clone();
+        std::thread::spawn(move || {
+            for m in queue {
+                clients.lock().unwrap().retain_mut(|ws| ws.send(m.clone()).is_ok());
+            }
+        });
         match TcpListener::bind(addr) {
             Ok(listener) => {
                 eprintln!("[tv] WebSocket on ws://{addr}");
@@ -57,24 +62,21 @@ impl Tv {
                         // block the next one.
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         // A TV browser that stops reading (out of memory, the
-                        // white screen) must not block the kiosk on a full send
-                        // buffer: after this a send fails and the client is dropped.
+                        // white screen): after this a send fails and the client is dropped.
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         if let Ok(mut ws) = tungstenite::accept(stream) {
-                            let mut inner = accept.inner.lock().unwrap();
-                            if let Some(b) = inner.busy {
-                                let _ = ws.send(msg(if b { "busy" } else { "idle" }));
+                            if let Some(b) = *accept.busy.lock().unwrap() {
+                                let _ = ws.send(state_msg(b));
                             }
-                            inner.clients.push(ws);
+                            accept.clients.lock().unwrap().push(ws);
                         }
                     }
                 });
                 let beat = tv.clone();
                 std::thread::spawn(move || loop {
                     std::thread::sleep(HEARTBEAT);
-                    let mut inner = beat.inner.lock().unwrap();
-                    if let Some(b) = inner.busy {
-                        inner.broadcast(&msg(if b { "busy" } else { "idle" }));
+                    if let Some(b) = *beat.busy.lock().unwrap() {
+                        let _ = beat.out.send(state_msg(b));
                     }
                 });
             }
@@ -86,23 +88,22 @@ impl Tv {
     /// Report busy (someone shopping) or idle; sends only on a change, the
     /// heartbeat repeats it.
     pub fn set_busy(&self, busy: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.busy != Some(busy) {
-            inner.busy = Some(busy);
-            inner.broadcast(&msg(if busy { "busy" } else { "idle" }));
+        let mut last = self.busy.lock().unwrap();
+        if *last != Some(busy) {
+            *last = Some(busy);
+            let _ = self.out.send(state_msg(busy));
         }
     }
 
     pub fn page(&self, page: TvPage) {
-        let m = msg(match page {
+        let _ = self.out.send(msg(match page {
             TvPage::Next => "next",
             TvPage::Prev => "prev",
-        });
-        self.inner.lock().unwrap().broadcast(&m);
+        }));
     }
 
     pub fn clients(&self) -> usize {
-        self.inner.lock().unwrap().clients.len()
+        self.clients.lock().unwrap().len()
     }
 }
 

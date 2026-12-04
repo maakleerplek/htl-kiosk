@@ -70,6 +70,8 @@ export struct ToolRate {
 
 /// An open laser cut to pay at the kiosk.
 export struct LaserSessionRow {
+    /// Stable number of this cut, sent back when tapped.
+    key: int,
     name: string,
     minutes: int,
     /// Laser time as 3:12.
