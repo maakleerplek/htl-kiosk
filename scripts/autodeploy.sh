@@ -36,6 +36,8 @@ ci=$(curl -fsS "${auth[@]}" "https://api.github.com/repos/$REPO/commits/$new/che
 import json, sys
 runs = json.load(sys.stdin)["check_runs"]
 # Latest run per check only: a rerun or weekly scan replaces an older failure.
+# Dependabot update jobs say nothing about whether this commit works.
+runs = [r for r in runs if r["name"] != "Dependabot"]
 runs = list({r["name"]: r for r in sorted(runs, key=lambda r: r["id"])}.values())
 if any(r["status"] != "completed" for r in runs): print("pending")
 elif any(r["conclusion"] not in ("success", "skipped", "neutral") for r in runs): print("failed")
