@@ -90,7 +90,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         })
     } else {
-        let itc = InvenTreeConfig::from_env(&cfg.htl_name, cfg.hidden_categories.clone());
+        let itc = InvenTreeConfig::from_env(cfg.hidden_categories.clone());
         if itc.token.is_empty() {
             eprintln!("[inventree] INVENTREE_TOKEN is not set: lookups and checkout will fail");
         }

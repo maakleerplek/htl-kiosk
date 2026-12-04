@@ -55,14 +55,14 @@ pub trait Backend: Send {
     fn laser_sessions(&self) -> Vec<LaserSession> {
         vec![]
     }
-    /// Remove the cart from stock. Err holds the message for the screen.
-    fn checkout(&self, cart: &Cart) -> Result<(), String>;
+    /// Book the cart. Ok holds the amount to pay if a server priced it; Err the message for the screen.
+    fn checkout(&self, cart: &Cart) -> Result<Option<f64>, String>;
 }
 
 /// 3D-print price per gram when a filament has none set in InvenTree.
 pub const DEFAULT_PRINT_PRICE: f64 = 0.10;
 /// 3D-print price per gram with the visitor's own spool (brought along or bought here).
-// shortcut: same number as core/checkout.py PRINT_OWN_PER_GRAM, move to /api/till/rates when the kiosk switches to the till.
+// shortcut: same number as core/checkout.py PRINT_OWN_PER_GRAM, only for the cart screen: the server prices the sale. Read /api/checkout/rates if it ever changes.
 pub const OWN_PRINT_PRICE: f64 = 0.03;
 /// Machine price per minute when InvenTree has none (the stock app's default too).
 pub const DEFAULT_TOOL_PRICE: f64 = 0.50;
@@ -218,7 +218,7 @@ impl Backend for Demo {
         ]
     }
 
-    fn checkout(&self, cart: &Cart) -> Result<(), String> {
+    fn checkout(&self, cart: &Cart) -> Result<Option<f64>, String> {
         if !cfg!(test) {
             std::thread::sleep(std::time::Duration::from_millis(600));
         }
@@ -232,7 +232,7 @@ impl Backend for Demo {
         for (part, qty) in &cart.items {
             *stock.get_mut(&part.pk).unwrap() -= *qty as f64;
         }
-        Ok(())
+        Ok(None)
     }
 }
 

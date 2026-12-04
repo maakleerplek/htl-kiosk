@@ -7,7 +7,7 @@ The self-service till at the HTL: a Pi 3A+ (`pi@10.72.3.105`, hostname `interfac
 |---|---|
 | Scan → cart → pay flow (state machine) | `kiosk/src/state.rs` |
 | Cart, part shape (= `barcode_cache.json` entry) | `kiosk/src/cart.rs` |
-| InvenTree REST (lookups, stock, prices, booking) | `kiosk/src/inventree.rs`; offline/unknown stock: `backend.rs` |
+| InvenTree REST (lookups, stock, prices); sales go to htl-stock `/api/checkout/` | `kiosk/src/inventree.rs`; offline/unknown stock: `backend.rs` |
 | Barcode scanner / RFID (keyboard mode) | `kiosk/src/scanner.rs` (scan debounce in `lib.rs`) |
 | Payment QR (EPC/Wero) | `kiosk/src/payment.rs` |
 | Link to the TV page | `kiosk/src/tv.rs` (other side: htl-tv `hooks/useTvPage.ts`) |

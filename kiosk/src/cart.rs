@@ -33,6 +33,10 @@ impl Part {
 #[derive(Clone, Debug)]
 pub struct Print {
     pub material: String,
+    /// The filament (a part pk) the checkout server takes the price per gram from.
+    pub part: Option<i64>,
+    /// The visitor's own spool.
+    pub own: bool,
     pub grams: u32,
     pub per_gram: f64,
     pub minimum: f64,
@@ -149,7 +153,7 @@ pub struct Cart {
 }
 
 impl Cart {
-    /// One line per part: checkout spreads it over the part's stock items.
+    /// One line per part.
     pub fn add(&mut self, part: Part) {
         match self.items.iter_mut().find(|(p, _)| p.pk == part.pk) {
             Some((_, qty)) => *qty += 1,
@@ -285,7 +289,7 @@ mod tests {
     fn prints_add_to_the_total_and_are_removed_as_a_row() {
         let mut c = Cart::default();
         c.add(part(1));
-        c.prints.push(Print { material: "P9".into(), grams: 50, per_gram: 0.12, minimum: 5.0 });
+        c.prints.push(Print { material: "P9".into(), part: Some(9), own: false, grams: 50, per_gram: 0.12, minimum: 5.0 });
         assert!((c.total(|_| 2.0) - 8.0).abs() < 1e-9);   // 2.00 + 50 g × 0.12
         assert_eq!(c.units(), 2);
         assert_eq!(c.remove_one(1).as_deref(), Some("P9"));   // row 1 is the print
@@ -298,7 +302,7 @@ mod tests {
     }
 
     fn print(grams: u32) -> Print {
-        Print { material: "P9".into(), grams, per_gram: 0.1, minimum: 5.0 }
+        Print { material: "P9".into(), part: Some(9), own: false, grams, per_gram: 0.1, minimum: 5.0 }
     }
 
     #[test]

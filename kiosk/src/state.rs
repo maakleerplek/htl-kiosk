@@ -123,6 +123,8 @@ pub struct Machine {
     pub done_cart: Cart,
     /// Laser cuts ticked on the laser screen, by session id. Unticking or leaving removes nothing.
     pub picked_cuts: Vec<String>,
+    /// What the checkout server booked: the payment QR asks exactly this.
+    pub charged: Option<f64>,
     /// Counts visitors: the UI closes its pop-ups when this changes.
     pub resets: u32,
     last_interaction: Instant,
@@ -140,6 +142,7 @@ impl Machine {
             done_cart: Cart::default(),
             picked_cuts: vec![],
             resets: 0,
+            charged: None,
             last_interaction: now,
             entered: now,
             message_at: now,
@@ -167,6 +170,7 @@ impl Machine {
         self.cart.clear();
         self.picked_cuts.clear();   // the next visitor starts with nothing ticked
         self.last_part = None;
+        self.charged = None;
         self.resets = self.resets.wrapping_add(1);
         self.go(State::Idle, now);
     }
@@ -243,10 +247,10 @@ impl Machine {
         if grams == 0 {
             return Err("Enter the grams of your print.".into());
         }
-        let (material, per_gram) = match pick {
+        let (material, per_gram, part) = match pick {
             PrintPick::Filament(pk) => {
                 let part = be.part(pk).ok_or("Filament not found")?;
-                (part.name.clone(), be.print_price(&part))
+                (part.name.clone(), be.print_price(&part), Some(pk))
             }
             PrintPick::TypeOf(pk) => {
                 let kind = filament_type(&be.part(pk).ok_or("Filament not found")?.name).0;
@@ -254,15 +258,19 @@ impl Machine {
                     .catalog()
                     .iter()
                     .filter(|c| c.category.eq_ignore_ascii_case("filament") && filament_type(&c.part.name).0 == kind)
-                    .map(|c| be.print_price(&c.part))
-                    .fold(f64::INFINITY, f64::min);
-                (kind, if cheapest.is_finite() { cheapest } else { be.print_price(&Part::default()) })
+                    .map(|c| (be.print_price(&c.part), c.part.pk))
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                match cheapest {
+                    Some((price, pk)) => (kind, price, Some(pk)),
+                    None => (kind, be.print_price(&Part::default()), None),
+                }
             }
-            PrintPick::Unknown => (String::new(), be.print_price(&Part::default())),
-            PrintPick::Own => ("Own filament".into(), crate::backend::OWN_PRINT_PRICE),
+            PrintPick::Unknown => (String::new(), be.print_price(&Part::default()), None),
+            PrintPick::Own => ("Own filament".into(), crate::backend::OWN_PRINT_PRICE, None),
         };
         self.info(format!("3D print added: {grams} g {material}"));
-        self.cart.prints.push(Print { material, grams, per_gram, minimum: be.print_minimum() });
+        let own = pick == PrintPick::Own;
+        self.cart.prints.push(Print { material, part, own, grams, per_gram, minimum: be.print_minimum() });
         Ok(())
     }
 
@@ -479,12 +487,13 @@ impl Machine {
         }
         self.last_interaction = now;
         match be.checkout(&self.cart) {
-            Ok(()) if self.cart.volunteer => {
+            Ok(_) if self.cart.volunteer => {
                 self.done_cart = self.cart.clone();
                 self.reset(now);
                 self.go(State::VolunteerDone, now);
             }
-            Ok(()) => {
+            Ok(total) => {
+                self.charged = total;
                 self.go(State::QrDisplay, now);
             }
             Err(e) => {

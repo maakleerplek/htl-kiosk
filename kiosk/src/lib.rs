@@ -156,8 +156,9 @@ fn build_view(m: &Machine, be: &dyn Backend, cfg: &Config, searching: &str) -> V
     let price = |p: &cart::Part| be.price(p);
     // The thank-you screen still lists what the volunteer took; the cart itself is already empty.
     let cart = if m.state == State::VolunteerDone { &m.done_cart } else { &m.cart };
+    // After a sale: what the server booked, in case a price changed since the last catalog load.
     // + 0.0: an empty f64 sum is -0.0, which prints as "€-0.00".
-    let total = cart.total(price) + 0.0;
+    let total = m.charged.unwrap_or_else(|| cart.total(price)) + 0.0;
     let mut cats: Vec<String> = cart.items.iter().map(|(p, _)| be.category(p)).collect();
     if !cart.prints.is_empty() {
         cats.push("3d print".into());

@@ -1,14 +1,14 @@
-//! The real backend: InvenTree's REST API: lookups, stock levels, sale prices, stock
-//! removal, barcode cache, plus a cached product catalog for the grid.
+//! The real backend: lookups, stock levels, sale prices, barcode cache and a cached product
+//! catalog from InvenTree's REST API. Sales go to the stock app's checkout (core/checkout.py).
 
 use crate::backend::{Backend, CatalogItem, LaserSession, StockLookupError, DEFAULT_MINIMUM, DEFAULT_PRINT_PRICE, DEFAULT_TOOL_PRICE};
-use crate::cart::{Cart, Part, Print, Tool, ToolTime};
+use crate::cart::{Cart, Part, Tool};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Catalog, prices and stock are reloaded this often.
 const REFRESH: Duration = Duration::from_secs(300);
@@ -16,6 +16,8 @@ const REFRESH: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(30);
 /// How often the laser timer's sessions are read.
 const LASER_POLL: Duration = Duration::from_secs(5);
+/// How long an unanswered sale keeps its key, like the stock app.
+const SALE_KEY_FOR: Duration = Duration::from_secs(300);
 /// A barcode that found nothing is not looked up again for this long.
 const MISS_TTL: Duration = Duration::from_secs(60);
 /// The barcode cache is written to the SD card at most this often.
@@ -32,9 +34,6 @@ pub struct InvenTreeConfig {
     pub host: Option<String>,
     pub cache_file: PathBuf,
     pub image_dir: PathBuf,
-    pub htl_name: String,
-    /// htl-tv, for the "recent activity" changelog.
-    pub tv_url: Option<String>,
     /// Categories that are never shown in the grid.
     pub hidden_categories: Vec<String>,
     /// 3D-print price per gram for a filament without its own (PRINT_PRICE_PER_GRAM).
@@ -46,25 +45,27 @@ pub struct InvenTreeConfig {
     pub cnc_price: f64,
     /// The stock app's laser service (laser timer sessions), LASER_URL. Gets no token.
     pub laser_url: String,
+    /// Where sales are booked, CHECKOUT_URL; by default on the same server as LASER_URL. Gets no token.
+    pub checkout_url: String,
 }
 
 impl InvenTreeConfig {
-    pub fn from_env(htl_name: &str, hidden_categories: Vec<String>) -> Self {
+    pub fn from_env(hidden_categories: Vec<String>) -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let laser_url: String = var("LASER_URL").unwrap_or_else(|| "https://10.72.1.246:8086/laser/api".into()).trim_end_matches('/').into();
         InvenTreeConfig {
             url: var("INVENTREE_URL").unwrap_or_else(|| "http://10.72.1.246".into()).trim_end_matches('/').into(),
             token: var("INVENTREE_TOKEN").unwrap_or_default(),
             host: var("INVENTREE_HOST"),
             cache_file: var("BARCODE_CACHE").unwrap_or_else(|| "barcode_cache.json".into()).into(),
             image_dir: var("IMAGE_CACHE").unwrap_or_else(|| "image_cache".into()).into(),
-            htl_name: htl_name.into(),
-            tv_url: var("TV_PRESENTATION_URL").map(|u| u.trim_end_matches('/').to_string()),
             hidden_categories,
             print_price: var("PRINT_PRICE_PER_GRAM").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PRINT_PRICE),
             print_minimum: var("PRINT_MINIMUM").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_MINIMUM),
             laser_price: var("LASER_PRICE_PER_MIN").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TOOL_PRICE),
             cnc_price: var("CNC_PRICE_PER_MIN").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TOOL_PRICE),
-            laser_url: var("LASER_URL").unwrap_or_else(|| "https://10.72.1.246:8086/laser/api".into()).trim_end_matches('/').into(),
+            checkout_url: var("CHECKOUT_URL").unwrap_or_else(|| format!("{}/api/checkout/", laser_url.trim_end_matches("/laser/api"))),
+            laser_url,
         }
     }
 }
@@ -163,10 +164,7 @@ struct Shared {
     catalog_saved: Mutex<Option<Instant>>,
     /// Open laser timer sessions, polled every few seconds.
     laser: RwLock<Vec<LaserSession>>,
-    /// Sold laser sessions not marked paid on the laser service yet: (session id, order).
-    /// Retried in the background and never offered again meanwhile.
-    /// shortcut: kept in memory only, lost on a restart; persist it if the laser service is often away.
-    laser_unmarked: Mutex<Vec<(String, String)>>,
+    sale: Mutex<SaleKey>,
 }
 
 pub struct InvenTree {
@@ -189,68 +187,45 @@ fn num(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str()?.parse().ok())
 }
 
-/// The `/api/stock/remove/` payload. Pure, so it can be tested.
-pub fn removal_payload(lines: &[(i64, f64)], volunteer: bool, htl_name: &str) -> Value {
-    let notes = if volunteer {
-        format!("Volunteer drink via Interface-stock ({htl_name})")
-    } else {
-        format!("Purchased via Interface-stock ({htl_name})")
-    };
-    json!({
-        "items": lines.iter().map(|(pk, q)| json!({"pk": pk, "quantity": q})).collect::<Vec<_>>(),
-        "notes": notes,
-    })
+/// The cart as core/checkout.py reads it: the server prices and books it.
+pub fn cart_json(cart: &Cart) -> Value {
+    let items: Vec<Value> = cart.items.iter().map(|(p, qty)| json!({"part": p.pk, "quantity": qty})).collect();
+    let prints: Vec<Value> = cart.prints.iter()
+        // For an own spool the server writes "Own filament" itself.
+        .map(|p| json!({"part": p.part, "material": if p.own { "" } else { p.material.as_str() }, "grams": p.grams, "own": p.own}))
+        .collect();
+    let machines: Vec<Value> = cart.times.iter()
+        .filter(|t| t.sessions.is_empty())
+        .map(|t| json!({"tool": t.tool.id(), "minutes": t.minutes}))
+        .collect();
+    let cuts: Vec<&str> = cart.times.iter().flat_map(|t| &t.sessions).map(|(id, _)| id.as_str()).collect();
+    json!({"items": items, "prints": prints, "machines": machines, "cuts": cuts,
+           "volunteer": cart.volunteer, "source": "interface-stock"})
 }
 
-/// The InvenTree customer the till sells to (same as the stock app).
-const TILL_CUSTOMER: &str = "Walk-in customer";
+/// The key of a sale that got no answer yet: the same cart soon after sends it again,
+/// so the server returns the first order instead of booking a second one.
+#[derive(Default)]
+struct SaleKey(Option<(String, String, Instant)>);
+
+impl SaleKey {
+    fn key_for(&mut self, cart: &str, now: Instant) -> String {
+        match &self.0 {
+            Some((c, key, at)) if c == cart && now.duration_since(*at) < SALE_KEY_FOR => key.clone(),
+            _ => {
+                let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+                let key = format!("kiosk-{nanos:x}");
+                self.0 = Some((cart.to_string(), key.clone(), now));
+                key
+            }
+        }
+    }
+}
+
 const PRINT_PRICE_TEMPLATE: &str = "3D-print prijs per gram";
 const MINIMUM_TEMPLATE: &str = "Minimum";
 /// Category of the machine parts (htl-tv's INVENTREE_MACHINE_CATEGORY).
 const MACHINE_CATEGORY: &str = "machinegebruik";
-
-/// One 3D print as a sales-order extra line. `price` is its share of the payment
-/// (`Cart::machine_prices`), folded into the price per gram.
-pub fn print_line(order: i64, p: &Print, price: f64) -> Value {
-    json!({
-        "order": order,
-        "reference": "3D printing",
-        "description": p.material,
-        "quantity": p.grams,
-        "price": format!("{:.4}", price / p.grams as f64),
-        "price_currency": "EUR",
-    })
-}
-
-/// Machine time as a sales-order extra line. Its share of the payment, with the
-/// top-up to the minimum, is folded into the price per minute, so minutes × price stays what was paid.
-pub fn time_line(order: i64, t: &ToolTime, price: f64) -> Value {
-    json!({
-        "order": order,
-        "reference": t.tool.reference(),
-        // The cuts' names, as the stock app books them; none = typed in at the till.
-        "description": t.sessions.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ").chars().take(120).collect::<String>(),
-        "quantity": t.minutes,
-        "price": format!("{:.4}", price / t.minutes as f64),
-        "price_currency": "EUR",
-    })
-}
-
-/// Spread `qty` over a part's stock items, fullest first. None = not enough stock.
-pub fn spread(mut stock: Vec<(i64, f64)>, qty: u32) -> Option<Vec<(i64, f64)>> {
-    stock.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let mut left = qty as f64;
-    let mut out = vec![];
-    for (pk, have) in stock {
-        if left <= 0.0 {
-            break;
-        }
-        let take = left.min(have);
-        out.push((pk, take));
-        left -= take;
-    }
-    (left <= 0.0).then_some(out)
-}
 
 impl Shared {
     fn get(&self, path_or_url: &str) -> Result<Value, String> {
@@ -430,17 +405,10 @@ impl Shared {
     /// Book 3D prints and machine time as one sales order of extra lines: reference "3D printing",
     /// the filament as description, grams × price per gram. The stock app
     /// books them the same way, so the analytics see both.
-    /// Retry marking sold sessions paid, then read the open sessions with time that are not in a web checkout.
+    /// Read the open sessions with time that are not in a web checkout.
     fn poll_laser(&self) {
-        let pending: Vec<_> = self.laser_unmarked.lock().unwrap().clone();
-        for (id, order) in pending {
-            if self.mark_laser_paid(&id, &order) {
-                self.laser_unmarked.lock().unwrap().retain(|(i, _)| *i != id);
-            }
-        }
         let Ok(mut resp) = self.agent.get(format!("{}/sessions", self.cfg.laser_url)).call() else { return };
         let Ok(v) = resp.body_mut().read_json::<Value>() else { return };
-        let skip: Vec<String> = self.laser_unmarked.lock().unwrap().iter().map(|(i, _)| i.clone()).collect();
         let sessions: Vec<LaserSession> = v
             .get("sessions")
             .and_then(Value::as_array)
@@ -455,7 +423,7 @@ impl Shared {
                 let started = s.get("created").and_then(Value::as_str).and_then(|c| c.get(11..16)).unwrap_or("").to_string();
                 let has_preview = s.get("has_preview").is_some_and(|v| v.as_u64() == Some(1) || v.as_bool() == Some(true));
                 let preview = if has_preview { self.cut_preview(&id) } else { None };
-                (minutes > 0 && !skip.contains(&id)).then_some(LaserSession { id, name, minutes, seconds, started, preview })
+                (minutes > 0).then_some(LaserSession { id, name, minutes, seconds, started, preview })
             })
             .collect();
         // The image cache is RAM on this Pi (overlay): drop previews of cuts that are gone.
@@ -487,57 +455,6 @@ impl Shared {
         std::fs::write(&tmp, bytes).ok()?;
         std::fs::rename(&tmp, &file).ok()?;
         Some(file)
-    }
-
-    /// Tell the laser service the session is paid on `order`, like the stock app's checkout does.
-    fn mark_laser_paid(&self, id: &str, order: &str) -> bool {
-        self.agent
-            .post(format!("{}/sessions/{id}/paid", self.cfg.laser_url))
-            .send_json(json!({ "order": order }))
-            .is_ok_and(|r| r.status().is_success())
-    }
-
-    /// Returns the sales order's reference.
-    /// `volunteer`: booked at €0, so the analytics count it as volunteer use, not money in.
-    fn sell_services(&self, cart: &Cart) -> Result<String, String> {
-        let (prints, times, volunteer) = (&cart.prints, &cart.times, cart.volunteer);
-        let (print_prices, time_prices) = cart.machine_prices();
-        const T: Duration = Duration::from_secs(10);
-        let ok = |r: Result<(u16, Value), String>| match r {
-            Ok((200 | 201, v)) => Ok(v),
-            Ok((code, v)) => Err(format!("API error {code}: {v}")),
-            Err(e) => Err(e),
-        };
-        let customer = results(self.get(&format!("/api/company/?is_customer=true&search={}", TILL_CUSTOMER.replace(' ', "%20")))?)
-            .into_iter()
-            .find(|c| c.get("name").and_then(Value::as_str) == Some(TILL_CUSTOMER))
-            .and_then(|c| c.get("pk")?.as_i64())
-            .ok_or("No till customer in InvenTree")?;
-        let order = ok(self.post("/api/order/so/", &json!({"customer": customer, "description": if volunteer { "Volunteer machine use via Interface-stock" } else { "Machine use via Interface-stock" }}), T))?;
-        let pk = order.get("pk").and_then(Value::as_i64).ok_or("No sales order created")?;
-        let reference = order.get("reference").and_then(Value::as_str).unwrap_or_default().to_string();
-        let book = || -> Result<(), String> {
-            let print_lines = prints.iter().zip(&print_prices).map(|(p, &price)| print_line(pk, p, price));
-            for mut line in print_lines.chain(times.iter().zip(&time_prices).map(|(t, &price)| time_line(pk, t, price))) {
-                if volunteer {
-                    line["price"] = json!("0.0000");
-                }
-                ok(self.post("/api/order/so-extra-line/", &line, T))?;
-            }
-            ok(self.post(&format!("/api/order/so/{pk}/issue/"), &json!({}), T))?;
-            // Without SALESORDER_SHIP_COMPLETE the first call only reaches "shipped".
-            for _ in 0..2 {
-                ok(self.post(&format!("/api/order/so/{pk}/complete/"), &json!({"accept_incomplete": true}), T))?;
-                if self.get(&format!("/api/order/so/{pk}/"))?.get("status").and_then(Value::as_i64) == Some(30) {
-                    break;
-                }
-            }
-            Ok(())
-        };
-        book().inspect_err(|_| {
-            let _ = self.post(&format!("/api/order/so/{pk}/cancel/"), &json!({}), T);
-        })?;
-        Ok(reference)
     }
 
     /// (stock item pk, quantity) of every in-stock item of a part.
@@ -616,22 +533,6 @@ impl Shared {
         })
     }
 
-    fn changelog(&self, action: &str, name: &str, quantity: u32, price: Option<f64>) {
-        let Some(tv) = self.cfg.tv_url.clone() else { return };
-        let mut body = json!({"action": action, "source": "interface-stock", "item_name": name, "quantity": quantity});
-        if let Some(p) = price {
-            body["price"] = json!((p * 100.0).round() / 100.0);
-        }
-        let agent = self.agent.clone();
-        std::thread::spawn(move || {
-            let _ = agent
-                .post(format!("{tv}/api/changelog"))
-                .config()
-                .timeout_global(Some(Duration::from_secs(3)))
-                .build()
-                .send_json(&body);
-        });
-    }
 }
 
 fn urlencode(s: &str) -> String {
@@ -666,7 +567,7 @@ impl InvenTree {
             refresh_now: AtomicBool::new(true),
             catalog_saved: Default::default(),
             laser: Default::default(),
-            laser_unmarked: Default::default(),
+            sale: Default::default(),
         });
         let bg = sh.clone();
         let laser = sh.clone();
@@ -828,112 +729,122 @@ impl Backend for InvenTree {
         (per_minute, pk.and_then(|pk| cat.minimums.get(&pk)).copied().unwrap_or(0.0))
     }
 
-    fn checkout(&self, cart: &Cart) -> Result<(), String> {
+    fn checkout(&self, cart: &Cart) -> Result<Option<f64>, String> {
         let sh = &self.sh;
-        if sh.cfg.token.is_empty() {
-            return Err("INVENTREE_TOKEN not configured".into());
-        }
-        // A paid line without a sale price would go out for free: price()
-        // shows 0 for it on purpose, so refuse it here instead of booking it.
-        if !cart.volunteer {
-            let prices = &sh.catalog.read().unwrap().prices;
-            if let Some((p, _)) = cart.items.iter().find(|(p, _)| !prices.contains_key(&p.pk)) {
-                return Err(format!("No price for {}. Ask a volunteer.", p.name));
-            }
-        }
-        // Re-check every line against live stock. InvenTree clamps a removal
-        // at zero instead of refusing it, so without this a cart could be
-        // charged for stock that is no longer there.
-        let mut lines = vec![];
+        // The server sells what InvenTree thinks is gone (it shows the difference there);
+        // at the till an empty shelf is refused instead.
         for (part, qty) in &cart.items {
-            let stock = sh.stock_items(part.pk).map_err(|_| "Cannot reach InvenTree to verify stock".to_string())?;
-            let available: f64 = stock.iter().map(|s| s.1).sum();
+            let available = self.stock(part.pk).map_err(|_| "Cannot reach InvenTree to verify stock".to_string())?;
             if available <= 0.0 {
                 return Err(format!("{} is out of stock", part.name));
             }
-            let spread = spread(stock, *qty).ok_or_else(|| format!("Only {}x {} left", available as u32, part.name))?;
-            lines.extend(spread);
-        }
-        if lines.is_empty() && !cart.items.is_empty() {
-            return Err("No stock items found to remove".into());
-        }
-        // Prints first: the stock is verified above, so the removal below rarely
-        // fails, and a failed print booking leaves the stock untouched.
-        if cart.always_paid() {
-            let order = sh.sell_services(cart)?;
-            // The sale stands; a session the laser service could not take now is retried by poll_laser.
-            for (id, _) in cart.times.iter().flat_map(|t| &t.sessions) {
-                if !sh.mark_laser_paid(id, &order) {
-                    sh.laser_unmarked.lock().unwrap().push((id.clone(), order.clone()));
-                }
-                sh.laser.write().unwrap().retain(|s| s.id != *id);
+            if available < *qty as f64 {
+                return Err(format!("Only {}x {} left", available as u32, part.name));
             }
         }
-        if !lines.is_empty() {
-            let payload = removal_payload(&lines, cart.volunteer, &sh.cfg.htl_name);
-            match sh.post("/api/stock/remove/", &payload, Duration::from_secs(10)) {
-                Ok((200 | 201, _)) => {}
-                Ok((code, _)) => return Err(format!("API error {code}")),
-                Err(e) => return Err(e),
-            }
+        let mut body = cart_json(cart);
+        let cart_text = body.to_string();
+        body["key"] = json!(sh.sale.lock().unwrap().key_for(&cart_text, Instant::now()));
+        // The server waits up to 30 s for InvenTree to ship the products.
+        let mut resp = sh
+            .agent
+            .post(&sh.cfg.checkout_url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .send_json(&body)
+            .map_err(|e| {
+                eprintln!("[checkout] {e}");
+                "No answer from the checkout server. Tap CHECKOUT again: it will not book twice.".to_string()
+            })?;
+        let status = resp.status().as_u16();
+        let answer: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+        if status != 200 {
+            return Err(answer.get("error").and_then(Value::as_str).map_or_else(|| format!("Checkout server error {status}"), String::from));
         }
-        let (action, paid) = if cart.volunteer { ("volunteer", false) } else { ("checkout", true) };
-        let (print_prices, time_prices) = cart.machine_prices();
-        for (p, price) in cart.prints.iter().zip(print_prices) {
-            sh.changelog(action, &format!("3D print · {} g {}", p.grams, p.material), 1, paid.then_some(price));
+        sh.sale.lock().unwrap().0 = None;
+        if let Some(w) = answer.get("warning").and_then(Value::as_str) {
+            eprintln!("[checkout] {w}");
         }
-        for (t, price) in cart.times.iter().zip(time_prices) {
-            sh.changelog(action, &format!("{} · {} min", t.tool.label(), t.minutes), 1, paid.then_some(price));
-        }
-        for (part, qty) in &cart.items {
-            if cart.volunteer {
-                sh.changelog("volunteer", &part.name, *qty, None);
-            } else {
-                let unit = self.price(part);
-                sh.changelog("checkout", &part.name, *qty, (unit > 0.0).then_some(unit * *qty as f64));
-            }
-        }
+        // Paid cuts leave the screen now, not at the next poll.
+        sh.laser.write().unwrap().retain(|s| !cart.times.iter().any(|t| t.sessions.iter().any(|(id, _)| *id == s.id)));
         // Show the new stock levels in the grid soon.
         sh.refresh_now.store(true, Ordering::Relaxed);
-        Ok(())
+        Ok(answer.pointer("/bill/total").and_then(num))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cart::{Print, ToolTime};
 
     #[test]
-    fn lines_keep_quantity_and_book_their_share() {
-        let job = ToolTime { tool: Tool::Laser, minutes: 4, per_minute: 0.5, minimum: 5.0, sessions: vec![], seconds: 0.0 };
-        let l = time_line(7, &job, 5.0);
-        assert_eq!((l["reference"].as_str(), l["quantity"].as_u64(), l["price"].as_str()), (Some("Lasertime"), Some(4), Some("1.2500")));
-        let job = ToolTime { tool: Tool::Cnc, minutes: 30, ..job };
-        assert_eq!((time_line(7, &job, 15.0)["reference"].as_str(), time_line(7, &job, 15.0)["price"].as_str()), (Some("CNC time"), Some("0.5000")));
-        let job = ToolTime { tool: Tool::Laser, sessions: vec![("s1".into(), "Cut 14:32".into()), ("s2".into(), "Cut 14:50".into())], ..job };
-        assert_eq!(time_line(7, &job, 15.0)["description"].as_str(), Some("Cut 14:32, Cut 14:50"));
-        let print = Print { material: "PLA".into(), grams: 20, per_gram: 0.1, minimum: 5.0 };
-        assert_eq!(print_line(7, &print, 2.5)["price"].as_str(), Some("0.1250"));
-    }
-
-    #[test]
-    fn payload_matches_python_version() {
-        let p = removal_payload(&[(101, 2.0), (205, 1.0)], false, "HTL Makerspace");
+    fn the_cart_goes_to_the_checkout_server_as_it_reads_it() {
+        let job = ToolTime { tool: Tool::Cnc, minutes: 4, per_minute: 0.5, minimum: 5.0, sessions: vec![], seconds: 0.0 };
+        let cuts = ToolTime { tool: Tool::Laser, sessions: vec![("s1".into(), "Cut 14:32".into()), ("s2".into(), "Cut 14:50".into())], ..job.clone() };
+        let print = |part, own, material: &str| Print { material: material.into(), part, own, grams: 20, per_gram: 0.1, minimum: 5.0 };
+        let cart = Cart {
+            items: vec![(Part { pk: 8, ..Default::default() }, 2)],
+            prints: vec![print(Some(9), false, "PLA"), print(None, true, "Own filament")],
+            times: vec![job, cuts],
+            volunteer: true,
+        };
         assert_eq!(
-            p,
-            json!({"items": [{"pk": 101, "quantity": 2.0}, {"pk": 205, "quantity": 1.0}],
-                   "notes": "Purchased via Interface-stock (HTL Makerspace)"})
+            cart_json(&cart),
+            json!({"items": [{"part": 8, "quantity": 2}],
+                   "prints": [{"part": 9, "material": "PLA", "grams": 20, "own": false},
+                              {"part": null, "material": "", "grams": 20, "own": true}],
+                   "machines": [{"tool": "cnc", "minutes": 4}], "cuts": ["s1", "s2"],
+                   "volunteer": true, "source": "interface-stock"})
         );
-        let v = removal_payload(&[(7, 1.0)], true, "HTL");
-        assert_eq!(v["notes"], "Volunteer drink via Interface-stock (HTL)");
     }
 
     #[test]
-    fn spread_takes_fullest_first_across_items() {
-        assert_eq!(spread(vec![(1, 2.0), (2, 3.0)], 4), Some(vec![(2, 3.0), (1, 1.0)]));
-        assert_eq!(spread(vec![(1, 2.0), (2, 3.0)], 5), Some(vec![(2, 3.0), (1, 2.0)]));
-        assert_eq!(spread(vec![(1, 2.0), (2, 3.0)], 6), None);
-        assert_eq!(spread(vec![(1, 5.0)], 1), Some(vec![(1, 1.0)]));
+    fn a_retry_keeps_its_key_a_new_sale_does_not() {
+        let (mut k, t) = (SaleKey::default(), Instant::now());
+        let first = k.key_for("cola", t);
+        assert!(first.len() >= 8);
+        assert_eq!(k.key_for("cola", t + Duration::from_secs(10)), first);
+        let other = k.key_for("mate", t);
+        assert_ne!(other, first);
+        assert_ne!(k.key_for("mate", t + SALE_KEY_FOR), other);
+    }
+
+    #[test]
+    fn a_failed_sale_retries_with_the_same_key_and_the_total_is_the_servers() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/checkout/", server.local_addr().unwrap());
+        let seen = std::thread::spawn(move || {
+            [("502 Bad Gateway", r#"{"error":"The sale was not booked: down"}"#), ("200 OK", r#"{"reference":"SO-1","warning":null,"bill":{"total":5.0}}"#)]
+                .map(|(status, answer)| {
+                    let mut conn = BufReader::new(server.accept().unwrap().0);
+                    let (mut line, mut length) = (String::new(), 0);
+                    while conn.read_line(&mut line).unwrap() > 2 {
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    let mut body = vec![0; length];
+                    conn.read_exact(&mut body).unwrap();
+                    write!(conn.get_mut(), "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
+                    serde_json::from_slice::<Value>(&body).unwrap()
+                })
+        });
+        let dir = std::env::temp_dir().join(format!("kiosk-sale-{}", std::process::id()));
+        let mut cfg = InvenTreeConfig::from_env(vec![]);
+        (cfg.url, cfg.laser_url, cfg.checkout_url) = ("http://127.0.0.1:9".into(), "http://127.0.0.1:9".into(), url);
+        (cfg.cache_file, cfg.image_dir) = (dir.join("barcode_cache.json"), dir.join("img"));
+        let it = InvenTree::start(cfg);
+        let job = ToolTime { tool: Tool::Cnc, minutes: 4, per_minute: 0.5, minimum: 5.0, sessions: vec![], seconds: 0.0 };
+        let cart = Cart { times: vec![job], ..Default::default() };
+        assert_eq!(it.checkout(&cart), Err("The sale was not booked: down".into()));
+        assert_eq!(it.checkout(&cart), Ok(Some(5.0)));
+        let [first, second] = seen.join().unwrap();
+        assert_eq!(first["key"], second["key"]);
+        assert_eq!(first["machines"][0]["minutes"], 4);
     }
 
     #[test]

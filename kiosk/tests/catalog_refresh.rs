@@ -36,8 +36,8 @@ impl Backend for Slow {
     fn tool_rate(&self, _: Tool) -> (f64, f64) {
         (0.5, 5.0)
     }
-    fn checkout(&self, _: &Cart) -> Result<(), String> {
-        Ok(())
+    fn checkout(&self, _: &Cart) -> Result<Option<f64>, String> {
+        Ok(None)
     }
 }
 
